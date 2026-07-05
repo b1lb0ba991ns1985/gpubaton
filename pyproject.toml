@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpubaton"
+version = "0.1.0"
+description = "Lazy-loaded, self-cleaning GPU pipelines for hardware shared between multiple independent processes."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Libraries",
+]
+# Deliberately no hard dependency on torch — gpubaton's own core logic
+# (locking, lazy-load bookkeeping, the restart mechanism) works without
+# it; torch is only imported lazily, inside functions, and only touched
+# if it's actually installed. Bring your own torch/diffusers/whatever —
+# this library doesn't want an opinion on which GPU stack you're using.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

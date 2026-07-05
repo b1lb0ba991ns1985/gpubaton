@@ -1,0 +1,154 @@
+Metadata-Version: 2.4
+Name: gpubaton
+Version: 0.1.0
+Summary: Lazy-loaded, self-cleaning GPU pipelines for hardware shared between multiple independent processes.
+License: MIT
+Classifier: Development Status :: 3 - Alpha
+Classifier: Intended Audience :: Developers
+Classifier: License :: OSI Approved :: MIT License
+Classifier: Programming Language :: Python :: 3
+Classifier: Topic :: Software Development :: Libraries
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0; extra == "dev"
+
+# gpubaton
+
+Lazy-loaded, self-cleaning GPU pipelines for hardware shared between
+multiple independent processes.
+
+## The problem
+
+You're running more than one GPU-hungry thing on a single consumer
+card — an LLM through Ollama, a diffusion pipeline for images, another
+for video. Each one needs to fully let go of VRAM when it's not
+actively working, so something else can use the card. Two things make
+this harder than it sounds:
+
+1. **In-process cleanup doesn't reliably work.** `gc.collect()` +
+   `torch.cuda.empty_cache()`, even with careful reference handling,
+   often leaves VRAM elevated. This is a real, widely-hit problem — see
+   [llama-cpp-python#1442](https://github.com/abetlen/llama-cpp-python/issues/1442)
+   for one of many examples — and the common advice is "restart the
+   inference server," treated as a manual troubleshooting step nobody's
+   automated.
+
+2. **Existing multi-model tools (LocalAI, Ollama, llama.cpp's router)
+   all manage models *inside one serving process*.** None of them
+   address several *independent, separately-developed* processes
+   taking turns on one GPU — which is exactly what you have if you're
+   running Ollama alongside your own custom pipelines.
+
+## What this library does
+
+- **Lazy-load, auto-release wrapper** (`ManagedPipeline`) — your model
+  loads on first use and is released after every call, success or
+  failure, using a real memory-release sequence (not just
+  `empty_cache()` — see the docstring on `release_gpu_memory()` for
+  why each step is there).
+- **An automatic restart *signal*, triggered safely** — if VRAM is still
+  elevated after cleanup, `.run()` sets `pipeline.needs_restart = True`.
+  It deliberately does **not** restart the process itself from inside
+  `.run()` — doing so would replace the entire process, including
+  whatever web server is mid-way through sending your own response,
+  before that response ever reached its caller. Call
+  `pipeline.restart_if_needed()` yourself, after your own response has
+  already gone out (e.g. as a FastAPI `BackgroundTask`), and *that*
+  actually performs the restart (`os.execv`) if the flag is set. Same
+  PID, same systemd unit if you're running one — just a clean slate.
+- **A hard rejection for overlapping calls**, not a queue — if you call
+  `.run()` while a previous call on the same instance is still
+  executing, you get `GenerationInProgress` immediately. This is
+  aimed at single-worker services where "wait for the previous one"
+  is the right answer, not silent queueing that could surprise a
+  caller with an unexpected delay.
+
+## What this library deliberately does NOT do
+
+**Cross-process coordination** (e.g. "tell my Ollama instance to
+release VRAM before I start, then reload it when I'm done") isn't a
+feature here — it's covered as a documented recipe in
+[`examples/ollama_handoff_recipe.py`](examples/ollama_handoff_recipe.py)
+instead. Every co-tenant process has its own eviction API (Ollama's
+`keep_alive=0`, llama.cpp's per-model unload endpoint, a raw PyTorch
+process you control yourself), so there's no honest way to make this
+one-size-fits-all without either being wrong for most setups or so
+abstract it stops being useful. Adapt the recipe to whatever you're
+actually running alongside.
+
+## Install
+
+```bash
+pip install gpubaton
+```
+
+## Usage
+
+```python
+import torch
+from diffusers import SomePipeline
+from gpubaton import ManagedPipeline
+
+class MyPipeline(ManagedPipeline):
+    def _load(self):
+        pipe = SomePipeline.from_pretrained("...", torch_dtype=torch.bfloat16)
+        pipe.enable_model_cpu_offload()
+        return pipe
+
+pipeline = MyPipeline()
+
+# Loads on first call, releases after every call regardless of outcome.
+image = pipeline.run(lambda pipe: pipe(prompt="a fox in an autumn forest").images[0])
+```
+
+**In a real service**, check `needs_restart` and trigger it as a
+background task, so the restart only happens after your response has
+already been sent:
+
+```python
+from fastapi import FastAPI, BackgroundTasks, HTTPException
+
+app = FastAPI()
+pipeline = MyPipeline()
+
+@app.post("/generate")
+async def generate(prompt: str, background_tasks: BackgroundTasks):
+    try:
+        image = pipeline.run(lambda pipe: pipe(prompt=prompt).images[0])
+    except Exception as exc:
+        background_tasks.add_task(pipeline.restart_if_needed)
+        raise HTTPException(status_code=500, detail=str(exc))
+    background_tasks.add_task(pipeline.restart_if_needed)
+    return {"image": image}
+```
+
+See [`examples/`](examples/) for a full working example adapted from a
+real production pipeline (Z-Image-Turbo), and the Ollama handoff recipe
+for cross-process coordination.
+
+## Configuring the restart backstop
+
+```python
+class MyPipeline(ManagedPipeline):
+    restart_threshold_gb = 0.5  # more aggressive than the 1.0GB default
+    # or:
+    restart_threshold_gb = None  # disable entirely — cleanup only, no restart guarantee
+```
+
+## Honest limitations
+
+- The restart mechanism assumes you're running this inside a
+  standalone worker/service process (ideally under a process
+  supervisor like systemd with `Restart=on-failure`, so the re-exec is
+  seamless). It is **not** safe to use inside a library imported into
+  someone else's long-lived application process — `os.execv` replaces
+  the entire running process.
+- This library has an opinion about *how* to release memory and *when*
+  to give up and restart. It has no opinion about *what* you're
+  running — bring your own model-loading code.
+- Built out of real, hands-on VRAM debugging on a single consumer GPU
+  (RTX 5060 Ti, 16GB) running Ollama + two diffusion pipelines
+  side by side. The core logic is tested without needing a GPU (see
+  `tests/`), but the actual VRAM-threshold behavior is only meaningfully
+  verifiable on real hardware — this library doesn't pretend otherwise.

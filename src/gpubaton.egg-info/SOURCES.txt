@@ -1,0 +1,9 @@
+README.md
+pyproject.toml
+src/gpubaton/__init__.py
+src/gpubaton.egg-info/PKG-INFO
+src/gpubaton.egg-info/SOURCES.txt
+src/gpubaton.egg-info/dependency_links.txt
+src/gpubaton.egg-info/requires.txt
+src/gpubaton.egg-info/top_level.txt
+tests/test_managed_pipeline.py
